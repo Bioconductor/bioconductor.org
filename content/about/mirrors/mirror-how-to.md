@@ -1,144 +1,175 @@
-# How to mirror Bioconductor repository #
+# How to mirror Bioconductor package repositories #
 
-Bioconductor package repositories may be mirrored with `rsync`  This
-is appropriate if you or your user community requires frequent local
-access to many packages, where access to the main repository would be
-expensive or impossible (e.g., because users can only access
-repositories behind a firewall).
+Mirror Bioconductor's package repositories if your users need frequent
+local access to many packages, or can't reach bioconductor.org directly
+(for example, from behind a firewall).
 
-## SSH key and IP address for `rsync`
+bioconductor.org publishes a **manifest**: a list of every file in the
+current release and devel package repositories, with sizes and MD5s,
+that any HTTP client can sync from. It replaces rsync over SSH from
+`master.bioconductor.org`, which is being retired. **No credentials,
+sign-up form or SSH key are needed.** You fetch the manifest, fetch the
+files, recreate the symlinks and serve the tree.
 
-Using `rsync` requires that you provide Bioconductor with minimal information
-that includes (a) with an ssh public key and (b) the IP address(es) from which
-you will perform `rsync`. If you would like to request rsync access please fill
-out this google form: [private mirror/rsync request form](https://forms.gle/d42JmFCfyJPjpsWT8)
+> **Read this before running any sync command.** `packages/release/` and
+> `packages/devel/` are not directories on bioconductor.org. The site
+> resolves them on each request, and the object storage behind it has no
+> symlinks. A sync scoped to `packages/release/` sees an empty listing
+> rather than an error, and with `rclone sync` or `aws s3 sync --delete`
+> an empty source **deletes your entire existing mirror to match it**.
+> Always sync from the manifest, always `copy` rather than `sync`, and
+> do a dry run first.
 
-[webmaster@bioconductor.org]: mailto:webmaster@bioconductor.org
+## Public and private mirrors
 
-## Public mirrors
+A mirror is public if it is listed on our [mirrors page](/about/mirrors/)
+and offered by R's `chooseBioCmirror()`. Public mirrors must serve
+HTTPS. To host one, fill out the
+[public Bioc mirror request form](https://forms.gle/2BREvZfQfwgo2rSR6).
+A private mirror needs no request: run the script below.
 
-A mirror is considered "public" if it is an option in R's
-`chooseBioCmirror()` function and listed on our [mirrors
-page](/about/mirrors/). Public mirrors must support https on their
-site. If you are interested in hosting a publicly available mirror
-site, please fill out this google form: [public Bioc mirror request form](https://forms.gle/2BREvZfQfwgo2rSR6)
+## What changed from rsync
 
-## Structure of the `rsync` command
+| | Old | New |
+|---|---|---|
+| Source | `bioc-rsync@master.bioconductor.org` over SSH | `https://bioconductor.org/api/v1/manifest/index.json` over HTTPS |
+| Access | SSH key, requested by form | none |
+| Tool | `rsync -zrtlv --delete` | `rclone copy --files-from` |
+| Symlinks | `release` and `devel`, made and updated by hand | listed in the manifest index; the script recreates them every run |
+| Current version numbers | in the rsync paths | in `index.json`, read every run |
 
-The overall structure of the `rsync` command is
+## The manifest
 
-    rsync SSH_OPTION -e "ssh -i /path/to/ssh" [OPTIONS] SRC DEST
+| Endpoint | Contents |
+|---|---|
+| `GET /api/v1/manifest/index.json` | which versions `release` and `devel` point at, the symlink map, the number of files in each manifest, generation time |
+| `GET /api/v1/manifest/<version>/<repo>.tsv.gz` | `path`, `size`, `md5`: one file per line, tab-separated |
 
-`SSH_OPTION` is required, and tells `rsync` to use SSH during the
-transfer. An appropriate command might be
+The repos are `bioc`, `data-annotation`, `data-experiment`, `workflows`
+and `books`, for the current release and devel only. Only the manifest
+names use a hyphen. The paths inside them are the usual
+`packages/<version>/data/annotation/` and `.../data/experiment/`, so
+`options(repos=)` and R's `etc/repositories` work unchanged. The
+manifest is regenerated hourly; syncing daily is enough.
 
-    -e "ssh -i ~/.ssh/"
+Older releases are not in the manifest. If you need them, ask through
+the [site problem form](https://github.com/seandavi/bioc-infrastructure/issues/new?template=site-problem.yml).
 
-This can often be abbreviated to `-e "ssh"`, and customized through an
-SSH config file.
+## Choosing what to mirror
 
-`[OPTIONS]` determine how files are synchronized with the server. For
-a mirror, appropriate values are `-zrtlv --delete`.
+| Scope | Notes |
+|---|---|
+| `bioc` (`src/contrib`, `bin/windows`, `bin/macosx/*`) | Every mirror needs source. Binaries are comparable in size; skip them if your users build from source. |
+| `data-annotation`, `data-experiment` | Large; change rarely. |
+| `workflows`, `books` | Small. |
 
-`SRC` consists of the account and host for the connection, and the
-path on the host to the hierarchy to be synchronized. For instance, to
-synchronize the software packages on the current release branch one would use
+Release and devel together are roughly 320 GB. Check that you have the
+space before you start.
 
-    bioc-rsync@master.bioconductor.org:<%= config[:release_version] %>/bioc
-    
-`DEST` is the location on the local file system of the synchronized
-repository, e.g.,
+## Running the sync
 
-    ~/bioconductor_repositories/<%= config[:release_version] %>/bioc
+[`mirror-sync.sh`](https://seandavi.github.io/bioc-infrastructure/mirror-sync.sh)
+is a short wrapper around `rclone copy`. It needs `bash`, `curl`,
+`gunzip`, `jq` and [`rclone`](https://rclone.org/install/), and checks
+for them before doing anything. It runs on Linux and macOS
+(`brew install jq rclone`).
 
-Thus a complete command might be
+    curl -fsSLO https://seandavi.github.io/bioc-infrastructure/mirror-sync.sh
+    chmod +x mirror-sync.sh
+    DEST=/srv/bioc RCLONE_DRY_RUN=true ./mirror-sync.sh   # dry run first
+    DEST=/srv/bioc ./mirror-sync.sh
 
-    rsync -e "ssh -i ~/.ssh" -zrtlv --delete \
-        bioc-rsync@master.bioconductor.org:<%= config[:release_version] %>/bioc \
-        ~/bioconductor_repositories/<%= config[:release_version] %>/bioc
+`DEST` is the directory you serve as the site root. From cron, daily is
+plenty:
 
-## Example: `rsync` an entire Bioconductor release
+    17 3 * * *  DEST=/srv/bioc /usr/local/bin/mirror-sync.sh >> /var/log/bioc-mirror-sync.log 2>&1
 
-This is appropriate if you are providing your user community with a
-version of the entire Bioconductor release, with software, data
-annotation, and data experiment packages. The following uses
-Bioconductor version <%= config[:release_version] %>, the current
-release.
+### What it does
 
-### Directory structure
+1. **Reads `index.json`** for the current release and devel versions,
+   every run. Nothing is pinned: at a release, the script follows the
+   new version numbers by itself.
+2. **Lists every file** in those versions' manifests for the repos you
+   carry, then applies your `INCLUDE` and `EXCLUDE` patterns. A failed
+   manifest download stops the run.
+3. **Copies with `rclone copy --files-from`.** Only new and changed
+   files are fetched, judged by size and modification time. rclone
+   writes each file under a temporary name and renames it when it is
+   complete, so your server never serves a half-written file.
+4. **Recreates the symlinks** (`release`, `devel` and the R-version
+   aliases inside `contrib/`). rclone can't make them, and without them
+   URLs that go through them return 404 on your mirror.
 
-Pick a destination directory where files will be mirrored. Let's say
-this will be in `/dest`.  This directory should be served by your web
-server.  Under that you'll need a directory called `packages`.  This
-directory must be present as it is part of the structure of a
-Bioconductor repository.  Underneath `packages` should be a directory
-corresponding to the versions of Bioconductor that you will host. The
-current release version is <%= config[:release_version] %> and the
-current devel version is <%= config[:devel_version] %>. We recommend
-you use symlinks called `release` and `devel` that always point to the
-current release and devel versions; this way you will never have to
-change your rsync commands. __But__ you should change the symlink
-targets with every Bioconductor release (see the
-[release schedule](/developers/release-schedule/) for exact dates).
+**It never deletes.** Old package versions stay on disk until you remove
+them. After each Bioconductor release, delete the retired version
+yourself, e.g. `rm -rf /srv/bioc/packages/<old version>`; that also
+clears the older tarballs that piled up while it was current.
 
-The following commands will create the directory structure you'll need
-(remember that `/dest` is just an example of the destination directory
-you could use; you can put this directory anywhere on your system
-where there is enough free space).
+### Settings
 
-    mkdir -p /dest/packages
-    mkdir /dest/packages/<%= config[:release_version] %> # current release
-    mkdir /dest/packages/<%= config[:devel_version] %> # current devel
-    ln -s /dest/packages/<%= config[:release_version] %> /dest/packages/release # change these links
-    ln -s /dest/packages/<%= config[:release_version] %> /dest/packages/devel   # every 6 months (with Bioc release)
+| Variable | Default | |
+|---|---|---|
+| `DEST` | (required) | Directory you serve as the site root. |
+| `REPOS` | `bioc data-annotation data-experiment workflows books` | Which repositories to carry. |
+| `INCLUDE` | everything | Extended regex; copy only paths that match. |
+| `EXCLUDE` | nothing | Extended regex; skip paths that match. |
+| `RCLONE_*` | | Any rclone setting, e.g. `RCLONE_TRANSFERS=16` for more parallel downloads. |
 
-### `rsync` the Bioconductor release repository
+Patterns match the full path, e.g.
+`packages/3.24/bioc/src/contrib/limma_4.0.0.tar.gz`. Source packages
+only, no data repos:
 
-To synchronize an entire release, use the command
+    DEST=/srv/bioc REPOS="bioc workflows books" INCLUDE='/src/contrib/' ./mirror-sync.sh
 
-    rsync -e "ssh" -zrtlv --delete bioc-rsync@master.bioconductor.org:release /dest/packages/release
+The exit status is 0 when the run is done, and non-zero with a message
+on stderr otherwise. A failed run has deleted nothing; rerun it.
 
-It is also possible to separately synchronize just the software
-packages...
+### Without the script
 
-    rsync -e "ssh" -zrtlv --delete bioc-rsync@master.bioconductor.org:release/bioc /dest/packages/release/bioc
+You can run the script's steps by hand or adapt them. The part that
+matters is the file list:
 
-...or the data annotation and data experiment packages
+    curl -fsS https://bioconductor.org/api/v1/manifest/3.24/bioc.tsv.gz | gunzip | cut -f1 \
+      | grep '/src/contrib/' > files.txt
+    test -s files.txt
+    rclone copy --http-url https://bioconductor.org :http: /srv/bioc --files-from files.txt --no-traverse
 
-    rsync -e "ssh" -zrtlv --delete bioc-rsync@master.bioconductor.org:release/data /dest/packages/release/data
+A bare `rclone sync` against a directory URL, the way `rsync` used to
+work, isn't possible: the site serves no directory listings.
 
-### `rsync` the Bioconductor devel repository
+## Serving
 
-To mirror all Bioconductor 'devel' (version <%= config[:devel_version] %>)
-repositories:
+Apache and nginx serve the tree as it is. Two things to get right:
 
-    rsync -e "ssh" -zrtlv --delete bioc-rsync@master.bioconductor.org:devel /dest/packages/devel
+- **Follow symlinks.** Apache needs `Options +FollowSymLinks` on the
+  directory, or every `release/` URL returns 403.
+- **Do not copy `.htaccess` from the old origin.** It redirects
+  old-release traffic to the archive, which would send your users away
+  from your own mirror.
 
-Bioconductor devel software repository:
+Users point at your mirror as before:
 
-    rsync -e "ssh" -zrtlv --delete bioc-rsync@master.bioconductor.org:devel/bioc /dest/packages/devel/bioc
+    options(BioC_mirror = "https://mirror.example.org")
+    BiocManager::install("GEOquery")
 
-Bioconductor devel annotation and experiment data repositories:
+## Moving an existing rsync mirror
 
-    rsync -e "ssh" -zrtlv --delete bioc-rsync@master.bioconductor.org:devel/data /dest/packages/devel/data
+Point the script at the `DEST` you already serve and run it by hand the
+first time. rsync kept the old server's timestamps, which differ from
+the new site's, so the first run may download much of the tree again;
+later runs fetch only what changed. If `packages/release` or
+`packages/devel` is a real directory rather than a symlink, move it
+aside first, or the script's link lands inside it. Nothing is deleted,
+so files the old tree has that the manifest doesn't stay until you
+remove them.
 
-## Additional information ##
+When you have switched, please tell us through the
+[site problem form](https://github.com/seandavi/bioc-infrastructure/issues/new?template=site-problem.yml)
+so we can close your rsync account.
 
-Make sure the directory above `packages` is served by a web server. 
+## More detail
 
-Bioconductor is **big** (> 188GB for BioC <%= config[:devel_version] %>).
-Please check the size of what will be transferred with e.g. `rsync -e "ssh"
--avn bioc-rsync@master.bioconductor.org:release` and make sure you have enough
-room on your local disk before you start.
-
-It is recommended that package repositories be synchronized in release once or
-twice a month as release changes less frequently. Devel branch may be synced
-more often if necessary but no more than once a week.
-
-**Begin** using your new local repository by making it accessible on your
-webserver. See the **"contriburl"** option to **install.packages()** (utils)
-for more information.
-
-The [Bioconductor](/) package repositories for the current release and devel
-reside at [https://master.bioconductor.org](https://master.bioconductor.org) in
-the Amazon cloud.
+The [full mirror documentation](https://seandavi.github.io/bioc-infrastructure/mirror-how-to.html)
+and the design notes in
+[`MIRRORS.md`](https://github.com/seandavi/bioc-infrastructure/blob/main/packages/edge/MIRRORS.md)
+explain how the manifest is built and why.
